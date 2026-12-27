@@ -2,15 +2,36 @@
 
 Runs two instances of an adapter with only one of them active, using nothing but Kafka.
 
-| Module | What it shows |
+**Adding this to your own service? Read the [integration guide](leader-election-library/README.md).**
+
+## Modules
+
+| Module | What it is |
 |---|---|
-| `leader-election-library` | `KafkaLeaderElector`: a consumer group on a one-partition topic picks the leader |
-| `trades-adapter` | Polls a simulated API. A shared `transactional.id` fences the old leader; checkpoint and output commit together |
-| `price-adapter` | Kafka in, Kafka out. The input topic's consumer group is the election; a `transactional.id` per node |
+| `leader-election-library` | The reusable part: elector, `LeaderTask`, `CheckpointedPublisher`, `/leader` endpoint |
+| `trades-adapter` | Example: polls a simulated API using the library |
+| `price-adapter` | Example: Kafka in, Kafka out, using configuration only |
 
-Java 21+, Spring Boot 4, Gradle, Docker.
+## How it works
 
-## Run
+```
+                 adapters.leader (1 partition, stays empty)
+                          |
+              group "trades-adapter-election"
+              /                           \
+   node-1: holds partition 0        node-2: holds nothing
+   LEADER                           standby
+     |
+     +-- polls source
+     +-- transaction: output records + checkpoint
+```
+
+- Kafka gives the partition to one group member, which is the leader.
+- If the leader stops heartbeating, the partition moves to the other node.
+- The new leader calls `initTransactions()` with the same `transactional.id`, which stops the old one
+  from committing, then resumes from the checkpoint.
+
+## Run in Docker
 
 ```powershell
 docker compose up -d --build
@@ -21,53 +42,93 @@ docker compose up -d --build
 | trades 1 and 2 | http://localhost:8081/leader, http://localhost:8082/leader |
 | prices 1 and 2 | http://localhost:8083/leader, http://localhost:8084/leader |
 
-Kill, then freeze, each leader and check the output topics for duplicates and gaps:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/verify-failover.ps1
-```
-
 Stop and discard the data:
 
 ```powershell
 docker compose down -v
 ```
 
-## Tests (no Docker needed)
+## Run against a real Kafka cluster
+
+1. Have the topics created (never by the application):
+
+   | Topic | Partitions | Config |
+   |---|---|---|
+   | `adapters.leader` | exactly 1 | default |
+   | `trades-adapter.checkpoint` | 1 | `cleanup.policy=compact` |
+   | `trades.out` | as needed | |
+   | `prices.in` | 1 | |
+   | `prices.out` | as needed | |
+
+   Use replication factor 3 and `min.insync.replicas=2`. Brokers need
+   `transaction.state.log.replication.factor=3` and `min.isr=2`, which are the Kafka defaults.
+
+2. Get permissions: see [step 2 of the guide](leader-election-library/README.md#2-get-the-permissions).
+
+3. Supply the connection. Normally your connection library does this through a `KafkaClientSettings`
+   bean (`trades-adapter`) or Spring Kafka configuration (`price-adapter`). Without one, set
+   `KAFKA_BOOTSTRAP` and any `spring.kafka.properties.*` your cluster needs.
+
+   **SSL/SASL has not been tested.** It should need only the usual client properties.
+
+4. Build and start two instances, each in its own terminal:
 
 ```powershell
-./gradlew test
+./gradlew bootJar
 ```
 
-Known issue: on Windows with JDK 25 the combined run has sometimes hung after the tests finished.
-Running one module at a time worked, for example `./gradlew :trades-adapter:test`.
-
-## How it works
-
-```
- adapters.leader (1 partition)
-          |
-   group "trades-adapter-election"
-   node-1: assigned  -> LEADER  -> polls API, publishes output + checkpoint in one transaction
-   node-2: nothing   -> standby
+```powershell
+$env:KAFKA_BOOTSTRAP='your-broker:9092'; $env:INSTANCE_ID='node-1'; $env:SERVER_PORT='8081'; java -jar trades-adapter/build/libs/trades-adapter-0.1.0-SNAPSHOT.jar
 ```
 
-Each adapter has its own `group.id`, so adapters share the leader topic but are elected independently.
-To add a polling adapter: implement `LeaderTask`, expose it as a bean and set `leader-election.adapter`.
+```powershell
+$env:KAFKA_BOOTSTRAP='your-broker:9092'; $env:INSTANCE_ID='node-2'; $env:SERVER_PORT='8082'; java -jar trades-adapter/build/libs/trades-adapter-0.1.0-SNAPSHOT.jar
+```
 
-## Settings
+   `price-adapter` starts the same way, with its own jar and ports.
 
-| Property | Default | Meaning |
-|---|---|---|
-| `leader-election.adapter` | none | Election name, the same on all nodes |
-| `leader-election.site-active` | `true` | `false` keeps a standby site out of the election (`SITE_ACTIVE`) |
-| `leader-election.session-timeout` | `10s` | Roughly how long failover takes after a crash |
-| `leader-election.topic` | `adapters.leader` | Must have exactly one partition |
+## Test
+
+### Automated, no Docker needed
+
+```powershell
+./gradlew :leader-election-library:test
+```
+
+```powershell
+./gradlew :price-adapter:test
+```
+
+They cover: one leader and takeover, the inactive site, resuming from a checkpoint, fencing, and the
+Kafka in/out transaction. `./gradlew test` runs everything, but on Windows with JDK 25 the combined
+run has sometimes hung after the tests finished.
+
+### Failover in Docker
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/verify-failover.ps1
+```
+
+Takes about four minutes. It kills, then freezes, each leader and checks both output topics for
+duplicates and gaps.
+
+### Failover on a real cluster
+
+The script relies on Docker, so do the same by hand:
+
+| Step | Expected |
+|---|---|
+| Call `/leader` on both instances | Exactly one is leader |
+| Stop the leader process | The other leads within about 10 seconds and resumes from the checkpoint |
+| Restart it | It rejoins; there is still one leader |
+| Suspend the leader for 30 seconds, then resume | The other takes over; the old one publishes nothing new and may exit |
+| Read `trades.out` with `--isolation-level read_committed` | Sequence numbers have no duplicates or gaps |
+| Start with `SITE_ACTIVE=false` | No instance leads |
 
 ## Limits
 
-- Kafka transactions protect Kafka output only. Other side effects (API calls, file moves, database writes) need their own duplicate protection.
-- Downstream consumers must use `isolation.level=read_committed`.
+- Kafka transactions protect Kafka output only, not API calls, file moves or database writes.
 - A node cut off from Kafka may keep calling its source until it notices; it cannot commit.
-- Cross-site failover and topic mirroring are not part of this POC; only the `SITE_ACTIVE` switch is.
-- One broker with replication factor 1, and no security. Not for production.
+- In `price-adapter`, leadership can move back to a restarted node, which adds one handover.
+- Cross-site failover and topic mirroring are not included; only the `SITE_ACTIVE` switch is.
+- The Docker setup is one broker, replication factor 1 and no security. Not for production.

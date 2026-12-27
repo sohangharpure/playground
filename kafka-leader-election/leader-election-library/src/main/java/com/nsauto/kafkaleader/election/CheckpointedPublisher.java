@@ -1,4 +1,4 @@
-package com.nsauto.kafkaleader.trades;
+package com.nsauto.kafkaleader.election;
 
 import java.time.Duration;
 import java.util.HashMap;
@@ -18,77 +18,81 @@ import org.apache.kafka.common.serialization.StringSerializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.nsauto.kafkaleader.election.LeaderTask;
+/**
+ * Ready-made {@link LeaderTask} for adapters that poll a source: fences the previous leader, resumes
+ * from the checkpoint, and commits each batch and its checkpoint in one Kafka transaction.
+ */
+public class CheckpointedPublisher implements LeaderTask {
 
-/** Polls the trade API while leader. Output and checkpoint are committed in one transaction. */
-public class TradesAdapter implements LeaderTask {
-
-    private static final Logger log = LoggerFactory.getLogger(TradesAdapter.class);
-    /** The SAME on every node, so that a new leader fences the old one. */
-    static final String TRANSACTIONAL_ID = "trades-adapter";
+    private static final Logger log = LoggerFactory.getLogger(CheckpointedPublisher.class);
 
     private final Map<String, Object> producerConfig;
     private final Map<String, Object> consumerConfig;
-    private final TradeApi api;
-    private final String outputTopic;
     private final String checkpointTopic;
+    private final CheckpointedSource source;
+    private final Duration pollInterval;
 
-    public TradesAdapter(Map<String, Object> baseProducerConfig, Map<String, Object> baseConsumerConfig,
-            TradeApi api, String outputTopic, String checkpointTopic) {
-        this.producerConfig = new HashMap<>(baseProducerConfig);
-        producerConfig.put(ProducerConfig.TRANSACTIONAL_ID_CONFIG, TRANSACTIONAL_ID);
+    /**
+     * @param adapter         used as the transactional.id, so it is the same on every node
+     * @param checkpointTopic compacted, one partition, one per adapter
+     */
+    public CheckpointedPublisher(String adapter, String checkpointTopic, KafkaClientSettings settings,
+            CheckpointedSource source, Duration pollInterval) {
+        this.producerConfig = new HashMap<>(settings.producer());
+        producerConfig.put(ProducerConfig.TRANSACTIONAL_ID_CONFIG, adapter);
         producerConfig.put(ProducerConfig.TRANSACTION_TIMEOUT_CONFIG, 10_000);
         producerConfig.put(ProducerConfig.ACKS_CONFIG, "all");
         producerConfig.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         producerConfig.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
 
-        this.consumerConfig = new HashMap<>(baseConsumerConfig);
+        this.consumerConfig = new HashMap<>(settings.consumer());
         consumerConfig.remove(ConsumerConfig.GROUP_ID_CONFIG);
         consumerConfig.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
         consumerConfig.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
         consumerConfig.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
         consumerConfig.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
 
-        this.api = api;
-        this.outputTopic = outputTopic;
         this.checkpointTopic = checkpointTopic;
+        this.source = source;
+        this.pollInterval = pollInterval;
     }
 
     @Override
     public void run(BooleanSupplier stillLeader) throws Exception {
         try (KafkaProducer<String, String> producer = new KafkaProducer<>(producerConfig)) {
             producer.initTransactions(); // fences the previous leader
-            long last = readCheckpoint(); // only after fencing
-            log.info("Resuming after sequence {}", last);
+            String checkpoint = readCheckpoint(); // only after fencing
+            log.info("Resuming from checkpoint {}", checkpoint);
 
             while (stillLeader.getAsBoolean()) {
-                List<Trade> trades = api.fetchAfter(last);
-                if (!trades.isEmpty()) {
+                CheckpointedSource.Batch batch = source.poll(checkpoint);
+                if (!batch.records().isEmpty() || batch.checkpoint() != null) {
                     producer.beginTransaction();
-                    for (Trade trade : trades) {
-                        producer.send(new ProducerRecord<>(outputTopic, trade.id(), trade.toJson()));
+                    batch.records().forEach(producer::send);
+                    if (batch.checkpoint() != null) {
+                        producer.send(new ProducerRecord<>(checkpointTopic, "checkpoint", batch.checkpoint()));
                     }
-                    long next = trades.getLast().sequence();
-                    producer.send(new ProducerRecord<>(checkpointTopic, "lastSequence", Long.toString(next)));
                     producer.commitTransaction(); // throws if we have been fenced
-                    last = next;
-                    log.info("Published up to sequence {}", last);
+                    if (batch.checkpoint() != null) {
+                        checkpoint = batch.checkpoint();
+                    }
+                    log.info("Published {} records, checkpoint {}", batch.records().size(), checkpoint);
                 }
-                Thread.sleep(500);
+                Thread.sleep(pollInterval);
             }
         }
     }
 
-    long readCheckpoint() {
+    private String readCheckpoint() {
         TopicPartition partition = new TopicPartition(checkpointTopic, 0);
         try (KafkaConsumer<String, String> consumer = new KafkaConsumer<>(consumerConfig)) {
             consumer.assign(List.of(partition));
             consumer.seekToBeginning(List.of(partition));
             long end = consumer.endOffsets(List.of(partition)).get(partition);
-            long last = 0;
+            String last = null;
             while (consumer.position(partition) < end) {
                 for (ConsumerRecord<String, String> record : consumer.poll(Duration.ofMillis(500))) {
-                    last = Long.parseLong(record.value());
+                    last = record.value();
                 }
             }
             return last;

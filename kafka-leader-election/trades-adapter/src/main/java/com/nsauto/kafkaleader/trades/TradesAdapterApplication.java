@@ -1,9 +1,13 @@
 package com.nsauto.kafkaleader.trades;
 
+import java.time.Duration;
+
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.boot.kafka.autoconfigure.KafkaProperties;
 import org.springframework.context.annotation.Bean;
+
+import com.nsauto.kafkaleader.election.CheckpointedPublisher;
+import com.nsauto.kafkaleader.election.KafkaClientSettings;
 
 @SpringBootApplication
 public class TradesAdapterApplication {
@@ -18,8 +22,8 @@ public class TradesAdapterApplication {
     }
 
     @Bean
-    TradesAdapter tradesAdapter(KafkaProperties kafka, TradeApi api) {
-        return new TradesAdapter(kafka.buildProducerProperties(), kafka.buildConsumerProperties(), api,
-                "trades.out", "trades-adapter.checkpoint");
+    CheckpointedPublisher tradesPublisher(KafkaClientSettings kafka, TradeApi api) {
+        return new CheckpointedPublisher("trades-adapter", "trades-adapter.checkpoint", kafka,
+                new TradesSource(api, "trades.out"), Duration.ofMillis(500));
     }
 }

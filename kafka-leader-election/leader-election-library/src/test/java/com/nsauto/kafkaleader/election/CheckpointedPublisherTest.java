@@ -1,4 +1,4 @@
-package com.nsauto.kafkaleader.trades;
+package com.nsauto.kafkaleader.election;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -22,7 +22,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.kafka.test.EmbeddedKafkaKraftBroker;
 
-class TradesAdapterTest {
+class CheckpointedPublisherTest {
 
     static EmbeddedKafkaKraftBroker broker;
 
@@ -41,8 +41,21 @@ class TradesAdapterTest {
 
     @Test
     void aNewLeaderResumesFromTheCheckpointWithoutGapsOrDuplicates() throws Exception {
-        TradesAdapter adapter = new TradesAdapter(config(), config(), new SimulatedTradeApi(),
-                "trades.out", "trades-adapter.checkpoint");
+        KafkaClientSettings settings = new KafkaClientSettings() {
+            public Map<String, Object> consumer() {
+                return config();
+            }
+
+            public Map<String, Object> producer() {
+                return config();
+            }
+        };
+        CheckpointedSource numbers = checkpoint -> {
+            String next = Integer.toString(checkpoint == null ? 1 : Integer.parseInt(checkpoint) + 1);
+            return new CheckpointedSource.Batch(List.of(new ProducerRecord<>("trades.out", next, next)), next);
+        };
+        CheckpointedPublisher adapter = new CheckpointedPublisher("adapter", "trades-adapter.checkpoint",
+                settings, numbers, Duration.ofMillis(10));
 
         runFor(adapter, 3); // first leader
         runFor(adapter, 3); // its successor
@@ -59,7 +72,7 @@ class TradesAdapterTest {
             }
         }
         assertThat(published).containsExactlyElementsOf(
-                LongStream.rangeClosed(1, 6).mapToObj(n -> new Trade(n).id()).toList());
+                LongStream.rangeClosed(1, 6).mapToObj(Long::toString).toList());
     }
 
     @Test
@@ -75,7 +88,7 @@ class TradesAdapterTest {
         }
     }
 
-    private static void runFor(TradesAdapter adapter, int trades) throws Exception {
+    private static void runFor(CheckpointedPublisher adapter, int trades) throws Exception {
         AtomicInteger checks = new AtomicInteger();
         adapter.run(() -> checks.getAndIncrement() < trades);
     }
@@ -86,6 +99,6 @@ class TradesAdapterTest {
 
     private static KafkaProducer<String, String> producer() {
         return new KafkaProducer<>(Map.of("bootstrap.servers", broker.getBrokersAsString(),
-                "transactional.id", TradesAdapter.TRANSACTIONAL_ID), new StringSerializer(), new StringSerializer());
+                "transactional.id", "adapter"), new StringSerializer(), new StringSerializer());
     }
 }
