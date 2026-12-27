@@ -1,0 +1,13 @@
+spring:
+  application:
+    name: trades-adapter
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+
+leader-election:
+  adapter: trades-adapter
+  instance-id: ${INSTANCE_ID:local}
+  site-active: ${SITE_ACTIVE:true}
+
+server:
+  port: ${SERVER_PORT:8080}

@@ -1,0 +1,27 @@
+adapter:
+  instance-id: ${INSTANCE_ID:local}
+  site-active: ${SITE_ACTIVE:true}
+
+spring:
+  application:
+    name: price-adapter
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    consumer:
+      group-id: price-adapter # the SAME on every node
+      enable-auto-commit: false
+      isolation-level: read_committed
+      auto-offset-reset: earliest
+      properties:
+        group.protocol: classic
+        session.timeout.ms: 10000
+        heartbeat.interval.ms: 3000
+    producer:
+      # DIFFERENT on each node: fencing comes from consumer group membership
+      transaction-id-prefix: price-adapter-${adapter.instance-id}-
+      acks: all
+      properties:
+        transaction.timeout.ms: 10000
+
+server:
+  port: ${SERVER_PORT:8080}
